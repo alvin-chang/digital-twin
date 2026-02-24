@@ -1,0 +1,202 @@
+# OpenClaw Digital Twin System - Docker Compose
+# Complete stack: Data Processor, Persona Engine, Chat Service, PostgreSQL, Redis, Gitea
+
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: openclaw-postgres
+    environment:
+      POSTGRES_USER: openclaw
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+      POSTGRES_DB: openclaw
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-scripts:/docker-entrypoint-initdb.d
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openclaw"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - openclaw-network
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: openclaw-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - openclaw-network
+
+  # Data Processor Service
+  data-processor:
+    build:
+      context: ./apps/data-processor
+      dockerfile: Dockerfile
+    container_name: openclaw-data-processor
+    environment:
+      - PORT=3002
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-default-key-change-in-production}
+      - DATA_RETENTION_DAYS=${DATA_RETENTION_DAYS:-90}
+    volumes:
+      - takeout_uploads:/app/uploads
+      - behavioral_signatures:/app/signatures
+    ports:
+      - "3002:3002"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - openclaw-network
+    restart: unless-stopped
+
+  # Persona Engine Service
+  persona-engine:
+    build:
+      context: ./apps/persona-engine
+      dockerfile: Dockerfile
+    container_name: openclaw-persona-engine
+    environment:
+      - PORT=3001
+      - PERSONAS_DIR=/app/personas
+      - ADAPTERS_DIR=/app/adapters
+      - MAX_CACHED_ADAPTERS=3
+      - TRAINING_DATA_DIR=/app/training_data
+    volumes:
+      - personas:/app/personas
+      - adapters:/app/adapters
+      - training_data:/app/training_data
+      - behavioral_signatures:/app/signatures:ro
+    ports:
+      - "3001:3001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - openclaw-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # Chat Service
+  chat-service:
+    build:
+      context: ./apps/chat-service
+      dockerfile: Dockerfile
+    container_name: openclaw-chat-service
+    environment:
+      - PORT=3000
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://openclaw:${POSTGRES_PASSWORD:-secret}@postgres:5432/openclaw
+      - REDIS_URL=redis://redis:6379
+      - PERSONA_ENGINE_URL=http://persona-engine:3001
+      - LLM_PROVIDER=${LLM_PROVIDER:-dashscope}
+      - LLM_API_KEY=${LLM_API_KEY}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - CHAT_SERVICE_URL=http://chat-service:3000
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      persona-engine:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - openclaw-network
+    restart: unless-stopped
+
+  # Gitea Git Server
+  gitea:
+    image: gitea/gitea:1.21-nightly
+    container_name: openclaw-gitea
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - GITEA__database__DB_TYPE=postgres
+      - GITEA__database__HOST=postgres:5432
+      - GITEA__database__NAME=gitea
+      - GITEA__database__USER=openclaw
+      - GITEA__database__PASSWD=${POSTGRES_PASSWORD:-secret}
+      - GITEA__server__DOMAIN=${GITEA_DOMAIN:-localhost}
+      - GITEA__server__ROOT_URL=http://${GITEA_DOMAIN:-localhost}:3003/
+      - GITEA__server__HTTP_PORT=3000
+      - GITEA__service__DISABLE_REGISTRATION=false
+    volumes:
+      - gitea_data:/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "3003:3000"
+      - "222:22"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - openclaw-network
+    restart: unless-stopped
+
+  # Traefik Reverse Proxy (Optional)
+  traefik:
+    image: traefik:v3.0
+    container_name: openclaw-traefik
+    command:
+      - "--api.insecure=true"
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+    ports:
+      - "8080:80"
+      - "8443:443"
+      - "8090:8080"  # Traefik dashboard
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - openclaw-network
+    profiles:
+      - proxy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  takeout_uploads:
+  behavioral_signatures:
+  personas:
+  adapters:
+  training_data:
+  gitea_data:
+
+networks:
+  openclaw-network:
+    driver: bridge
